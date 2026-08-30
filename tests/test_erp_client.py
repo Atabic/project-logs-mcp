@@ -494,12 +494,1556 @@ class TestResolveLabelId:
 
 
 # =========================================================================
+# Team timelog approver client contract tests
+# =========================================================================
+
+
+def _team_month_row(
+    row_id: int,
+    *,
+    person_id: int = 1452,
+    person_name: str = "Alex Doe",
+    subteam_id: int = 1953,
+    subteam_name: str = "Fitnescity Core",
+    week_starting: str = "2026-08-03",
+    logged_time: float = 5.0,
+    is_completed: bool = False,
+    leaves: Any = None,
+) -> dict[str, Any]:
+    row = {
+        "id": row_id,
+        "person": {"id": person_id, "name": person_name},
+        "team": {"id": 1892, "name": "Fitnescity"},
+        "subteam": {"id": subteam_id, "name": subteam_name},
+        "week_starting": week_starting,
+        "logged_time": logged_time,
+        "is_completed": is_completed,
+    }
+    if leaves is not None:
+        row["leaves"] = leaves
+    return row
+
+
+def _team_month_live_distribution_row(
+    row_id: int,
+    *,
+    person_id: int = 1452,
+    person_name: str = "Alex Doe",
+    subteam_id: int = 1953,
+    subteam_name: str = "Fitnescity Core",
+    week_starting: str = "2026-08-03",
+    hours: int = 8,
+    minutes: int = 30,
+    is_completed: bool = False,
+    leaves: Any = None,
+) -> dict[str, Any]:
+    row = {
+        "id": row_id,
+        "person": {"id": person_id, "name": person_name},
+        "team": {"id": 1892, "name": "Fitnescity"},
+        "subteam": {"id": subteam_id, "name": subteam_name},
+        "is_completed": is_completed,
+        "weekly_distribution": [
+            {
+                "week_starting": week_starting,
+                "logged_time": {"hours": hours, "minutes": minutes},
+                "is_completed": is_completed,
+            }
+        ],
+    }
+    if leaves is not None:
+        row["leaves"] = leaves
+    return row
+
+
+class TestTeamTimelogApproverClient:
+    async def test_aggregate_accepts_live_rows_without_team_entity(
+        self, client: ERPClient
+    ) -> None:
+        row = _team_month_row(9001)
+        row.pop("team")
+
+        result = client._aggregate_team_month_rows(
+            [row],
+            [
+                {
+                    "week_starting": "2026-08-03",
+                    "incomplete_ids": [],
+                    "is_approved": False,
+                }
+            ],
+            team_id=1892,
+            team_name="Fitnescity",
+        )
+
+        assert result["status"] == "success"
+        assert result["people"][0]["person_id"] == 1452
+        assert result["people"][0]["subteams"] == [
+            {
+                "subteam_id": 1953,
+                "subteam_name": "Fitnescity Core",
+                "row_id": 9001,
+                "row_ids": [9001],
+            }
+        ]
+
+    @respx.mock
+    async def test_get_approver_teams_uses_fixed_route(self, client: ERPClient) -> None:
+        route = respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+
+        result = await client.get_approver_teams("tok")
+
+        assert result["status"] == "success"
+        assert route.calls.last.request.headers["authorization"] == "Token tok"
+
+    @respx.mock
+    async def test_team_month_details_uses_details_route(self, client: ERPClient) -> None:
+        route = respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+
+        result = await client.get_team_month_details("tok", team_id=1892, month="2026-08")
+
+        assert result["status"] == "success"
+        assert route.calls.last.request.url.params["team_id"] == "1892"
+        assert route.calls.last.request.url.params["month"] == "2026-08"
+
+    @pytest.mark.parametrize(
+        "details",
+        [
+            {"working_days": 21},
+            {"working_days": 21, "weeks": None},
+            {"working_days": 21, "weeks": {"week_starting": "2026-08-03"}},
+        ],
+    )
+    async def test_team_month_details_requires_list_weeks(
+        self, client: ERPClient, details: dict[str, Any]
+    ) -> None:
+        result = client._parse_team_month_details_result({"status": "success", "data": details})
+
+        assert result["status"] == "error"
+        assert "weeks" in result["message"].lower()
+
+    async def test_team_month_details_empty_weeks_has_no_approvable_week(
+        self, client: ERPClient
+    ) -> None:
+        result = client._parse_team_month_details_result(
+            {"status": "success", "data": {"working_days": 21, "weeks": []}}
+        )
+
+        assert result == {
+            "status": "success",
+            "working_days": 21,
+            "weeks": [],
+            "week_map": {},
+        }
+
+    async def test_team_month_details_rejects_duplicate_week_starting(
+        self, client: ERPClient
+    ) -> None:
+        result = client._parse_team_month_details_result(
+            {
+                "status": "success",
+                "data": {
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        },
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": True,
+                        },
+                    ],
+                },
+            }
+        )
+
+        assert result["status"] == "error"
+        assert "duplicate" in result["message"].lower()
+
+    @respx.mock
+    async def test_team_month_details_normalizes_numeric_string_team_id(
+        self, client: ERPClient
+    ) -> None:
+        route = respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+
+        result = await client.get_team_month_details("tok", team_id="1892", month="2026-08")
+
+        assert result["status"] == "success"
+        assert route.calls.last.request.url.params["team_id"] == "1892"
+
+    @respx.mock
+    async def test_team_month_details_rejects_non_integer_team_id_without_request(
+        self, client: ERPClient
+    ) -> None:
+        route = respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(200, json={})
+        )
+
+        result = await client.get_team_month_details("tok", team_id="1892/../../", month="2026-08")
+
+        assert result["status"] == "error"
+        assert "integer" in result["message"].lower()
+        assert not route.called
+
+    @respx.mock
+    async def test_team_month_page_uses_approver_endpoint(self, client: ERPClient) -> None:
+        route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"count": 0, "next": None, "previous": None, "results": []},
+            )
+        )
+
+        result = await client.get_team_month_project_logs_page(
+            "tok", team_id=1892, month="2026-08", limit=12, offset=0
+        )
+
+        assert result["status"] == "success"
+        assert route.calls.last.request.url.params["team_id"] == "1892"
+        assert route.calls.last.request.url.params["month"] == "2026-08"
+        assert route.calls.last.request.url.params["all_team"] == "false"
+        assert route.calls.last.request.url.params["limit"] == "12"
+        assert route.calls.last.request.url.params["offset"] == "0"
+
+    @respx.mock
+    async def test_team_month_page_normalizes_numeric_string_team_id(
+        self, client: ERPClient
+    ) -> None:
+        route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"count": 0, "next": None, "previous": None, "results": []},
+            )
+        )
+
+        result = await client.get_team_month_project_logs_page(
+            "tok", team_id="1892", month="2026-08", limit=12, offset=0
+        )
+
+        assert result["status"] == "success"
+        assert route.calls.last.request.url.params["team_id"] == "1892"
+
+    @respx.mock
+    async def test_team_month_page_rejects_non_integer_team_id_without_request(
+        self, client: ERPClient
+    ) -> None:
+        route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"count": 0, "next": None, "previous": None, "results": []},
+            )
+        )
+
+        result = await client.get_team_month_project_logs_page(
+            "tok", team_id="../1892", month="2026-08", limit=12, offset=0
+        )
+
+        assert result["status"] == "error"
+        assert "integer" in result["message"].lower()
+        assert not route.called
+
+    @respx.mock
+    async def test_person_all_logs_uses_summary_endpoint(self, client: ERPClient) -> None:
+        route = respx.get(f"{BASE_URL}/project-logs/approver/all-project-logs/1452/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "person_name": "Alex Doe",
+                    "weeks": [{"week_starting": "2026-08-03", "logged_time": 10.0}],
+                    "teams": [{"team_id": 1892, "team_name": "Fitnescity"}],
+                    "total_month_logged_time": 160.0,
+                    "leaves": [{"date": "2026-08-14", "type": "paid"}],
+                    "working_days": 21,
+                },
+            )
+        )
+
+        result = await client.get_person_all_logs("tok", person_id=1452, month="2026-08")
+
+        assert result["status"] == "success"
+        assert route.calls.last.request.url.params["month"] == "2026-08"
+
+    @respx.mock
+    async def test_person_all_logs_normalizes_numeric_string_person_id(
+        self, client: ERPClient
+    ) -> None:
+        route = respx.get(f"{BASE_URL}/project-logs/approver/all-project-logs/1452/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "person_name": "Alex Doe",
+                    "weeks": [],
+                    "teams": [],
+                    "total_month_logged_time": 0.0,
+                    "leaves": [],
+                    "working_days": 21,
+                },
+            )
+        )
+
+        result = await client.get_person_all_logs("tok", person_id="1452", month="2026-08")
+
+        assert result["status"] == "success"
+        assert route.calls.last.request.url.path.endswith("/1452/")
+
+    @respx.mock
+    async def test_person_all_logs_rejects_path_like_person_id_without_request(
+        self, client: ERPClient
+    ) -> None:
+        route = respx.get(f"{BASE_URL}/project-logs/approver/all-project-logs/1452/").mock(
+            return_value=httpx.Response(200, json={})
+        )
+
+        result = await client.get_person_all_logs("tok", person_id="../1452", month="2026-08")
+
+        assert result["status"] == "error"
+        assert "integer" in result["message"].lower()
+        assert not route.called
+
+    @respx.mock
+    async def test_reminder_posts_validated_shape(self, client: ERPClient) -> None:
+        teams_route = respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        route = respx.post(f"{BASE_URL}/project-logs/complete-logs-reminder/").mock(
+            return_value=httpx.Response(200, json={"message": "sent"})
+        )
+
+        result = await client.send_team_logs_reminder(
+            "tok", person_id=1452, subteam_id=1953, month="2026-08"
+        )
+
+        assert result["status"] == "success"
+        assert route.calls.last.request.content == (
+            b'{"person_id":1452,"subteam_id":1953,"date":"2026-08"}'
+        )
+        assert not teams_route.called
+
+    @respx.mock
+    async def test_reminder_normalizes_numeric_string_ids_in_body(self, client: ERPClient) -> None:
+        route = respx.post(f"{BASE_URL}/project-logs/complete-logs-reminder/").mock(
+            return_value=httpx.Response(200, json={"message": "sent"})
+        )
+
+        result = await client.send_team_logs_reminder(
+            "tok", person_id="1452", subteam_id="1953", month="2026-08"
+        )
+
+        assert result["status"] == "success"
+        assert route.calls.last.request.content == (
+            b'{"person_id":1452,"subteam_id":1953,"date":"2026-08"}'
+        )
+
+    @respx.mock
+    async def test_reminder_rejects_path_like_person_id_without_post(
+        self, client: ERPClient
+    ) -> None:
+        route = respx.post(f"{BASE_URL}/project-logs/complete-logs-reminder/").mock(
+            return_value=httpx.Response(200, json={"message": "sent"})
+        )
+
+        result = await client.send_team_logs_reminder(
+            "tok", person_id="1452/../../", subteam_id=1953, month="2026-08"
+        )
+
+        assert result["status"] == "error"
+        assert "integer" in result["message"].lower()
+        assert not route.called
+
+    @respx.mock
+    async def test_reminder_rejects_non_integer_subteam_id_without_post(
+        self, client: ERPClient
+    ) -> None:
+        route = respx.post(f"{BASE_URL}/project-logs/complete-logs-reminder/").mock(
+            return_value=httpx.Response(200, json={"message": "sent"})
+        )
+
+        result = await client.send_team_logs_reminder(
+            "tok", person_id=1452, subteam_id="oops", month="2026-08"
+        )
+
+        assert result["status"] == "error"
+        assert "integer" in result["message"].lower()
+        assert not route.called
+
+    @respx.mock
+    async def test_approve_week_posts_week_level_shape(self, client: ERPClient) -> None:
+        teams_route = respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        route = respx.post(f"{BASE_URL}/project-logs/approver/approve-team-logs/").mock(
+            return_value=httpx.Response(200, json={"approved": True})
+        )
+
+        result = await client.approve_team_logs(
+            "tok", team_id=1892, month="2026-08", week_starting="2026-08-03"
+        )
+
+        assert result["status"] == "success"
+        assert route.calls.last.request.content == (
+            b'{"team_id":1892,"month":"2026-08","week_starting":"2026-08-03"}'
+        )
+        assert not teams_route.called
+
+    @respx.mock
+    async def test_approve_week_normalizes_numeric_string_team_id_in_body(
+        self, client: ERPClient
+    ) -> None:
+        teams_route = respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        route = respx.post(f"{BASE_URL}/project-logs/approver/approve-team-logs/").mock(
+            return_value=httpx.Response(200, json={"approved": True})
+        )
+
+        result = await client.approve_team_logs(
+            "tok", team_id="1892", month="2026-08", week_starting="2026-08-03"
+        )
+
+        assert result["status"] == "success"
+        assert route.calls.last.request.content == (
+            b'{"team_id":1892,"month":"2026-08","week_starting":"2026-08-03"}'
+        )
+        assert not teams_route.called
+
+    @respx.mock
+    async def test_approve_week_rejects_non_integer_team_id_without_post(
+        self, client: ERPClient
+    ) -> None:
+        route = respx.post(f"{BASE_URL}/project-logs/approver/approve-team-logs/").mock(
+            return_value=httpx.Response(200, json={"approved": True})
+        )
+
+        result = await client.approve_team_logs(
+            "tok", team_id="1892/team", month="2026-08", week_starting="2026-08-03"
+        )
+
+        assert result["status"] == "error"
+        assert "integer" in result["message"].lower()
+        assert not route.called
+
+    @respx.mock
+    async def test_approve_team_logs_does_not_fetch_approver_teams(
+        self, client: ERPClient
+    ) -> None:
+        teams_route = respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 9999, "name": "Other Team"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        post_route = respx.post(f"{BASE_URL}/project-logs/approver/approve-team-logs/").mock(
+            return_value=httpx.Response(200, json={"approved": True})
+        )
+
+        result = await client.approve_team_logs(
+            "tok", team_id=1892, month="2026-08", week_starting="2026-08-03"
+        )
+
+        assert result["status"] == "success"
+        assert not teams_route.called
+        assert post_route.called
+
+    @respx.mock
+    async def test_list_team_timelogs_resolves_authorized_team_name_and_pages(
+        self, client: ERPClient
+    ) -> None:
+        team_route = respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"teams": [{"id": 1892, "name": "Fitnescity"}]},
+            )
+        )
+        details_route = respx.get(
+            f"{BASE_URL}/project-logs/approver/team-logs-month-details/"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        page_route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "count": 13,
+                        "results": [
+                            _team_month_row(
+                                9000 + idx,
+                                subteam_id=3000 + idx,
+                                subteam_name=f"Subteam {idx}",
+                                logged_time=1.0,
+                            )
+                            for idx in range(12)
+                        ],
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "count": 13,
+                        "results": [
+                            _team_month_row(
+                                9012,
+                                subteam_id=3012,
+                                subteam_name="Subteam 12",
+                                logged_time=1.0,
+                            )
+                        ],
+                    },
+                ),
+            ]
+        )
+
+        result = await client.list_team_timelogs("tok", "fitNeSCity", "2026-08")
+
+        assert result["status"] == "success"
+        assert result["team"] == "Fitnescity"
+        assert result["team_id"] == 1892
+        assert result["month"] == "2026-08"
+        assert result["working_days"] == 21
+        assert len(result["people"]) == 1
+        assert result["people"][0]["person_id"] == 1452
+        assert page_route.call_count == 2
+        assert page_route.calls[0].request.url.params["offset"] == "0"
+        assert page_route.calls[1].request.url.params["offset"] == "12"
+        assert team_route.called
+        assert details_route.called
+
+    @respx.mock
+    async def test_list_team_timelogs_rejects_page_count_drift_without_people(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        page_route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "count": 13,
+                        "results": [_team_month_row(9000 + idx) for idx in range(12)],
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={"count": 12, "results": [_team_month_row(9012)]},
+                ),
+            ]
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "error"
+        assert "count" in result["message"].lower()
+        assert "people" not in result
+        assert page_route.call_count == 2
+
+    @respx.mock
+    async def test_list_team_timelogs_rejects_inconsistent_short_page_without_people(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        page_route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "count": 13,
+                        "results": [_team_month_row(9000 + idx) for idx in range(11)],
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "count": 13,
+                        "results": [_team_month_row(9011), _team_month_row(9012)],
+                    },
+                ),
+            ]
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "error"
+        assert "page" in result["message"].lower()
+        assert "people" not in result
+        assert page_route.call_count == 1
+
+    @respx.mock
+    async def test_list_team_timelogs_accepts_rows_without_team_entity(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        row_without_team = _team_month_row(9001)
+        del row_without_team["team"]
+        respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"count": 1, "results": [row_without_team]},
+            )
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "success"
+        assert result["people"][0]["person_id"] == 1452
+
+    @respx.mock
+    async def test_list_team_timelogs_groups_duplicate_subteams_and_maps_incomplete_ids(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [9002],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "count": 2,
+                    "results": [
+                        _team_month_row(
+                            9001,
+                            logged_time=4.0,
+                            leaves=[{"date": "2026-08-14", "type": "paid"}],
+                        ),
+                        _team_month_row(
+                            9002,
+                            subteam_id=1954,
+                            subteam_name="Fitnescity QA",
+                            logged_time=6.0,
+                        ),
+                    ],
+                },
+            )
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "success"
+        assert result["weeks"] == [
+            {
+                "week_starting": "2026-08-03",
+                "incomplete_ids": [9002],
+                "is_approved": False,
+            }
+        ]
+        assert result["incomplete_people"] == [1452]
+        assert result["people"] == [
+            {
+                "person_id": 1452,
+                "name": "Alex Doe",
+                "subteams": [
+                    {
+                        "subteam_id": 1953,
+                        "subteam_name": "Fitnescity Core",
+                        "row_id": 9001,
+                        "row_ids": [9001],
+                    },
+                    {
+                        "subteam_id": 1954,
+                        "subteam_name": "Fitnescity QA",
+                        "row_id": 9002,
+                        "row_ids": [9002],
+                    },
+                ],
+                "team_hours": 10.0,
+                "total_hours": 10.0,
+                "weeks": [
+                    {
+                        "week_starting": "2026-08-03",
+                        "logged_time": 10.0,
+                        "is_completed": False,
+                    }
+                ],
+                "is_completed": False,
+                "leaves": [{"date": "2026-08-14", "type": "paid"}],
+            }
+        ]
+
+    @respx.mock
+    async def test_list_team_timelogs_accepts_live_distribution_shapes_and_numeric_leaves(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"count": 1, "results": [_team_month_live_distribution_row(9001, leaves=2)]},
+            )
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "success"
+        assert result["people"] == [
+            {
+                "person_id": 1452,
+                "name": "Alex Doe",
+                "subteams": [
+                    {
+                        "subteam_id": 1953,
+                        "subteam_name": "Fitnescity Core",
+                        "row_id": 9001,
+                        "row_ids": [9001],
+                    }
+                ],
+                "team_hours": 8.5,
+                "total_hours": 8.5,
+                "weeks": [
+                    {
+                        "week_starting": "2026-08-03",
+                        "logged_time": 8.5,
+                        "is_completed": True,
+                    }
+                ],
+                "is_completed": True,
+                "leaves": 2,
+            }
+        ]
+
+    @respx.mock
+    async def test_list_team_timelogs_uses_selected_team_hours_not_person_summary_totals(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        },
+                        {
+                            "week_starting": "2026-08-10",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        },
+                    ],
+                },
+            )
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "count": 2,
+                    "results": [
+                        _team_month_row(
+                            9001,
+                            week_starting="2026-08-03",
+                            logged_time=4.0,
+                            leaves=[{"date": "2026-08-14", "type": "paid"}],
+                        ),
+                        _team_month_row(9002, week_starting="2026-08-10", logged_time=6.0),
+                    ],
+                },
+            )
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "success"
+        assert result["people"] == [
+            {
+                "person_id": 1452,
+                "name": "Alex Doe",
+                "subteams": [
+                    {
+                        "subteam_id": 1953,
+                        "subteam_name": "Fitnescity Core",
+                        "row_id": 9001,
+                        "row_ids": [9001, 9002],
+                    },
+                ],
+                "team_hours": 10.0,
+                "total_hours": 10.0,
+                "weeks": [
+                    {
+                        "week_starting": "2026-08-03",
+                        "logged_time": 4.0,
+                        "is_completed": True,
+                    },
+                    {
+                        "week_starting": "2026-08-10",
+                        "logged_time": 6.0,
+                        "is_completed": True,
+                    },
+                ],
+                "is_completed": True,
+                "leaves": [{"date": "2026-08-14", "type": "paid"}],
+            }
+        ]
+
+    @respx.mock
+    async def test_list_team_timelogs_appends_duplicate_subteam_row_ids(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        },
+                        {
+                            "week_starting": "2026-08-10",
+                            "incomplete_ids": [9002],
+                            "is_approved": False,
+                        },
+                    ],
+                },
+            )
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "count": 2,
+                    "results": [
+                        _team_month_row(9001, week_starting="2026-08-03", logged_time=4.0),
+                        _team_month_row(9002, week_starting="2026-08-10", logged_time=6.0),
+                    ],
+                },
+            )
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "success"
+        assert result["incomplete_people"] == [1452]
+        assert result["people"][0]["is_completed"] is False
+        assert result["people"][0]["subteams"] == [
+            {
+                "subteam_id": 1953,
+                "subteam_name": "Fitnescity Core",
+                "row_id": 9001,
+                "row_ids": [9001, 9002],
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        ("failing_stage", "details_expected", "pages_expected"),
+        [
+            ("team list", False, False),
+            ("details", True, False),
+            ("first page", True, True),
+        ],
+    )
+    @respx.mock
+    async def test_list_team_timelogs_403_aborts_without_people(
+        self,
+        client: ERPClient,
+        failing_stage: str,
+        details_expected: bool,
+        pages_expected: bool,
+    ) -> None:
+        team_route = respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(
+                403 if failing_stage == "team list" else 200,
+                json=(
+                    {"detail": "Forbidden"}
+                    if failing_stage == "team list"
+                    else [{"id": 1892, "name": "Fitnescity"}]
+                ),
+            )
+        )
+        details_route = respx.get(
+            f"{BASE_URL}/project-logs/approver/team-logs-month-details/"
+        ).mock(
+            return_value=httpx.Response(
+                403 if failing_stage == "details" else 200,
+                json=(
+                    {"detail": "Forbidden"}
+                    if failing_stage == "details"
+                    else {
+                        "working_days": 21,
+                        "weeks": [
+                            {
+                                "week_starting": "2026-08-03",
+                                "incomplete_ids": [],
+                                "is_approved": False,
+                            }
+                        ],
+                    }
+                ),
+            )
+        )
+        page_route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                403 if failing_stage == "first page" else 200,
+                json=(
+                    {"detail": "Forbidden"}
+                    if failing_stage == "first page"
+                    else {"count": 0, "results": []}
+                ),
+            )
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "error"
+        assert result["status_code"] == 403
+        assert "people" not in result
+        assert team_route.called
+        assert details_route.called is details_expected
+        assert page_route.called is pages_expected
+
+    @respx.mock
+    async def test_list_team_timelogs_403_on_later_page_returns_no_partial_people(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        page_route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "count": 13,
+                        "results": [_team_month_row(9000 + idx) for idx in range(12)],
+                    },
+                ),
+                httpx.Response(403, json={"detail": "Forbidden"}),
+            ]
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "error"
+        assert result["status_code"] == 403
+        assert "people" not in result
+        assert page_route.call_count == 2
+
+    @respx.mock
+    async def test_list_team_timelogs_drops_earlier_rows_when_later_page_fails(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        page_route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "count": 13,
+                        "results": [_team_month_row(9000 + idx) for idx in range(12)],
+                    },
+                ),
+                httpx.Response(500, json={"error": "boom"}),
+            ]
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "error"
+        assert "people" not in result
+        assert page_route.call_count == 2
+
+    @respx.mock
+    async def test_list_team_timelogs_rejects_empty_page_before_count_exhausted(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        page_route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "count": 13,
+                        "results": [_team_month_row(9000 + idx) for idx in range(12)],
+                    },
+                ),
+                httpx.Response(200, json={"count": 13, "results": []}),
+            ]
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "error"
+        assert "empty page" in result["message"].lower()
+        assert "people" not in result
+        assert page_route.call_count == 2
+
+    @respx.mock
+    async def test_list_team_timelogs_rejects_missing_count_with_no_people(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        page_route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"results": [_team_month_row(9001)]},
+            )
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "error"
+        assert "count" in result["message"].lower()
+        assert "people" not in result
+        assert page_route.call_count == 1
+
+    @respx.mock
+    async def test_list_team_timelogs_rejects_non_integer_count_without_partial_people(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        page_route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            side_effect=[
+                httpx.Response(
+                    200,
+                    json={
+                        "count": 13,
+                        "results": [_team_month_row(9000 + idx) for idx in range(12)],
+                    },
+                ),
+                httpx.Response(
+                    200,
+                    json={"count": "thirteen", "results": [_team_month_row(9012)]},
+                ),
+            ]
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "error"
+        assert "count" in result["message"].lower()
+        assert "people" not in result
+        assert page_route.call_count == 2
+
+    @respx.mock
+    async def test_list_team_timelogs_rejects_non_list_results_with_no_people(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        page_route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"count": 1, "results": {"id": 9001}},
+            )
+        )
+
+        result = await client.list_team_timelogs("tok", "Fitnescity", "2026-08")
+
+        assert result["status"] == "error"
+        assert "results" in result["message"].lower()
+        assert "people" not in result
+        assert page_route.call_count == 1
+
+    @respx.mock
+    async def test_list_team_timelogs_rejects_unknown_team_without_month_calls(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        details_route = respx.get(
+            f"{BASE_URL}/project-logs/approver/team-logs-month-details/"
+        ).mock(return_value=httpx.Response(200, json={}))
+        page_route = respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(200, json={"count": 0, "results": []})
+        )
+
+        result = await client.list_team_timelogs("tok", "Unknown Team", "2026-08")
+
+        assert result["status"] == "error"
+        assert "not found" in result["message"].lower()
+        assert not details_route.called
+        assert not page_route.called
+
+    @respx.mock
+    async def test_approve_team_logs_rejects_week_with_incomplete_ids_without_post(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [9002],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-month-project-logs/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "count": 2,
+                    "results": [
+                        _team_month_row(9001, logged_time=4.0),
+                        _team_month_row(9002, logged_time=6.0),
+                    ],
+                },
+            )
+        )
+        post_route = respx.post(f"{BASE_URL}/project-logs/approver/approve-team-logs/").mock(
+            return_value=httpx.Response(200, json={"approved": True})
+        )
+
+        result = await client.approve_team_logs(
+            "tok", team_id=1892, month="2026-08", week_starting="2026-08-03"
+        )
+
+        assert result["status"] == "error"
+        assert "incomplete" in result["message"].lower()
+        assert not post_route.called
+
+    @pytest.mark.parametrize(
+        "week",
+        [
+            {
+                "week_starting": "2026-08-03",
+                "is_approved": False,
+            },
+            {
+                "week_starting": "2026-08-03",
+                "incomplete_ids": None,
+                "is_approved": False,
+            },
+            {
+                "week_starting": "2026-08-03",
+                "incomplete_ids": "9001",
+                "is_approved": False,
+            },
+            {
+                "week_starting": "2026-08-03",
+                "incomplete_ids": [],
+            },
+            {
+                "week_starting": "2026-08-03",
+                "incomplete_ids": [],
+                "is_approved": None,
+            },
+            {
+                "week_starting": "2026-08-03",
+                "incomplete_ids": [],
+                "is_approved": "false",
+            },
+            {
+                "week_starting": "2026-08-03",
+                "incomplete_ids": [],
+                "is_approved": 1,
+            },
+            {
+                "week_starting": "2026-08-03",
+                "incomplete_ids": [],
+                "is_approved": 0,
+            },
+        ],
+    )
+    @respx.mock
+    async def test_approve_team_logs_rejects_malformed_week_metadata_without_post(
+        self, client: ERPClient, week: dict[str, Any]
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"working_days": 21, "weeks": [week]},
+            )
+        )
+        post_route = respx.post(f"{BASE_URL}/project-logs/approver/approve-team-logs/").mock(
+            return_value=httpx.Response(200, json={"approved": True})
+        )
+
+        result = await client.approve_team_logs(
+            "tok", team_id=1892, month="2026-08", week_starting="2026-08-03"
+        )
+
+        assert result["status"] == "error"
+        assert "week" in result["message"].lower()
+        assert not post_route.called
+
+    @respx.mock
+    async def test_approve_team_logs_returns_already_approved_without_post(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-03",
+                            "incomplete_ids": [],
+                            "is_approved": True,
+                        }
+                    ],
+                },
+            )
+        )
+        post_route = respx.post(f"{BASE_URL}/project-logs/approver/approve-team-logs/").mock(
+            return_value=httpx.Response(200, json={"approved": True})
+        )
+
+        result = await client.approve_team_logs(
+            "tok", team_id=1892, month="2026-08", week_starting="2026-08-03"
+        )
+
+        assert result["status"] == "success"
+        assert result["already_approved"] is True
+        assert not post_route.called
+
+    @respx.mock
+    async def test_approve_team_logs_rejects_missing_week_without_post(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "working_days": 21,
+                    "weeks": [
+                        {
+                            "week_starting": "2026-08-10",
+                            "incomplete_ids": [],
+                            "is_approved": False,
+                        }
+                    ],
+                },
+            )
+        )
+        post_route = respx.post(f"{BASE_URL}/project-logs/approver/approve-team-logs/").mock(
+            return_value=httpx.Response(200, json={"approved": True})
+        )
+
+        result = await client.approve_team_logs(
+            "tok", team_id=1892, month="2026-08", week_starting="2026-08-03"
+        )
+
+        assert result["status"] == "error"
+        assert "not present" in result["message"].lower()
+        assert not post_route.called
+
+    @respx.mock
+    async def test_approve_team_logs_preflight_transport_failure_aborts_without_post(
+        self, client: ERPClient
+    ) -> None:
+        respx.get(f"{BASE_URL}/project-logs/approver/teams/").mock(
+            return_value=httpx.Response(200, json=[{"id": 1892, "name": "Fitnescity"}])
+        )
+        respx.get(f"{BASE_URL}/project-logs/approver/team-logs-month-details/").mock(
+            side_effect=httpx.ConnectError("Connection refused")
+        )
+        post_route = respx.post(f"{BASE_URL}/project-logs/approver/approve-team-logs/").mock(
+            return_value=httpx.Response(200, json={"approved": True})
+        )
+
+        result = await client.approve_team_logs(
+            "tok", team_id=1892, month="2026-08", week_starting="2026-08-03"
+        )
+
+        assert result["status"] == "error"
+        assert "temporarily unavailable" in result["message"].lower()
+        assert not post_route.called
+
+
+# =========================================================================
 # SEC-01: No email parameter on data-query methods
 # =========================================================================
 
 
 class TestSEC01NoEmailParam:
-    """Verify that data-query methods do NOT accept an ``email`` parameter."""
+    """Verify that data-query/write methods do NOT accept an ``email`` parameter."""
 
     _DATA_METHODS = [
         "get_active_projects",
@@ -508,9 +2052,16 @@ class TestSEC01NoEmailParam:
         "get_day_logs",
         "get_logs_for_date_range",
         "get_month_logs",
+        "get_approver_teams",
+        "get_team_month_details",
+        "get_team_month_project_logs_page",
+        "get_person_all_logs",
         "create_or_update_log",
         "delete_log",
         "complete_week_log",
+        "send_team_logs_reminder",
+        "approve_team_logs",
+        "list_team_timelogs",
         "fill_logs_for_days",
         "check_person_week_project_exists",
     ]
