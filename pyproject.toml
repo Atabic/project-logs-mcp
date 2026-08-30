@@ -25,6 +25,8 @@ warn_unused_configs = true
 [tool.ruff]
 target-version = "py312"
 line-length = 99
+force-exclude = true
+extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "A", "N", "S", "C4", "PT", "RUF"]
