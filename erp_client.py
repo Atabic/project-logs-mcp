@@ -146,6 +146,9 @@ _DEFAULT_LABEL_ID: int = 66
 _MAX_RECURSION_DEPTH: int = 20
 
 _MAX_TOKEN_LENGTH: int = 4096
+_APPROVER_PAGE_LIMIT: int = 12
+_MAX_APPROVER_MONTH_PAGES: int = 200
+_MAX_APPROVER_MONTH_ROWS: int = _APPROVER_PAGE_LIMIT * _MAX_APPROVER_MONTH_PAGES
 
 
 class ERPClient:
@@ -280,7 +283,7 @@ class ERPClient:
                     raise ValueError("Backend did not return an email")
 
                 # Validate token format before caching.
-                if not re.match(r'^[a-zA-Z0-9_.\-]{10,512}$', erp_token):
+                if not re.match(r"^[a-zA-Z0-9_.\-]{10,512}$", erp_token):
                     raise ValueError(
                         f"ERP backend returned invalid token format (length={len(erp_token)})"
                     )
@@ -707,6 +710,76 @@ class ERPClient:
             params={"year": year, "month": month},
         )
 
+    async def get_approver_teams(self, token: str) -> dict[str, Any]:
+        return await self._request("GET", "project-logs/approver/teams/", token)
+
+    async def get_team_month_details(
+        self,
+        token: str,
+        team_id: int | str,
+        month: str,
+    ) -> dict[str, Any]:
+        try:
+            team_id_int = self._coerce_runtime_int(team_id, "team_id", minimum=0)
+            month_value = self._validate_month(month)
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
+        return await self._request(
+            "GET",
+            "project-logs/approver/team-logs-month-details/",
+            token,
+            params={"team_id": team_id_int, "month": month_value},
+        )
+
+    async def get_team_month_project_logs_page(
+        self,
+        token: str,
+        team_id: int | str,
+        month: str,
+        limit: int | str,
+        offset: int | str,
+    ) -> dict[str, Any]:
+        try:
+            team_id_int = self._coerce_runtime_int(team_id, "team_id", minimum=0)
+            month_value = self._validate_month(month)
+            limit_int = self._coerce_runtime_int(limit, "limit", minimum=1)
+            offset_int = self._coerce_runtime_int(offset, "offset", minimum=0)
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
+        return await self._request(
+            "GET",
+            "project-logs/approver/team-month-project-logs/",
+            token,
+            params={
+                "team_id": team_id_int,
+                "month": month_value,
+                "limit": limit_int,
+                "offset": offset_int,
+                "all_team": False,
+            },
+        )
+
+    async def get_person_all_logs(
+        self,
+        token: str,
+        person_id: int | str,
+        month: str,
+    ) -> dict[str, Any]:
+        try:
+            person_id_int = self._coerce_runtime_int(person_id, "person_id", minimum=0)
+            month_value = self._validate_month(month)
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
+        return await self._request(
+            "GET",
+            f"project-logs/approver/all-project-logs/{person_id_int}/",
+            token,
+            params={"month": month_value},
+        )
+
     async def create_or_update_log(
         self,
         token: str,
@@ -932,6 +1005,130 @@ class ERPClient:
             data={"save_draft": bool(save_draft)},
         )
 
+    async def send_team_logs_reminder(
+        self,
+        token: str,
+        person_id: int | str,
+        subteam_id: int | str,
+        month: str,
+    ) -> dict[str, Any]:
+        try:
+            person_id_int = self._coerce_runtime_int(person_id, "person_id", minimum=0)
+            subteam_id_int = self._coerce_runtime_int(subteam_id, "subteam_id", minimum=0)
+            month_value = self._validate_month(month)
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
+        return await self._request(
+            "POST",
+            "project-logs/complete-logs-reminder/",
+            token,
+            data={"person_id": person_id_int, "subteam_id": subteam_id_int, "date": month_value},
+        )
+
+    async def approve_team_logs(
+        self,
+        token: str,
+        team_id: int | str,
+        month: str,
+        week_starting: str,
+    ) -> dict[str, Any]:
+        try:
+            team_id_int = self._coerce_runtime_int(team_id, "team_id", minimum=0)
+            month_value = self._validate_month(month)
+            week_starting_value = self._validate_iso_date(week_starting, "week_starting")
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
+        details_result = await self.get_team_month_details(token, team_id_int, month_value)
+        if details_result.get("status") != "success":
+            return details_result
+
+        parsed_details = self._parse_team_month_details_result(details_result)
+        if parsed_details.get("status") != "success":
+            return parsed_details
+        week_map = cast(dict[str, dict[str, Any]], parsed_details["week_map"])
+        target_week = week_map.get(week_starting_value)
+        if target_week is None:
+            return {
+                "status": "error",
+                "message": (
+                    f"Week starting {week_starting_value} is not present in team month details."
+                ),
+            }
+        if target_week["is_approved"]:
+            return {
+                "status": "success",
+                "already_approved": True,
+                "message": f"Week starting {week_starting_value} is already approved.",
+            }
+        if target_week["incomplete_ids"]:
+            return {
+                "status": "error",
+                "message": (
+                    f"Week starting {week_starting_value} has incomplete logs and cannot "
+                    "be approved."
+                ),
+            }
+
+        return await self._request(
+            "POST",
+            "project-logs/approver/approve-team-logs/",
+            token,
+            data={
+                "team_id": team_id_int,
+                "month": month_value,
+                "week_starting": week_starting_value,
+            },
+        )
+
+    async def list_team_timelogs(
+        self,
+        token: str,
+        team_name: str,
+        month: str,
+    ) -> dict[str, Any]:
+        try:
+            month_value = self._validate_month(month)
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
+        resolved_team = await self._resolve_authorized_team(token, team_name)
+        if resolved_team.get("status") != "success":
+            return resolved_team
+
+        team_id = cast(int, resolved_team["team_id"])
+        canonical_team_name = cast(str, resolved_team["team"])
+
+        details_result = await self.get_team_month_details(token, team_id, month_value)
+        parsed_details = self._parse_team_month_details_result(details_result)
+        if parsed_details.get("status") != "success":
+            return parsed_details
+
+        rows_result = await self._collect_team_month_rows(token, team_id, month_value)
+        if rows_result.get("status") != "success":
+            return rows_result
+
+        aggregated = self._aggregate_team_month_rows(
+            cast(list[dict[str, Any]], rows_result["rows"]),
+            cast(list[dict[str, Any]], parsed_details["weeks"]),
+            team_id,
+            canonical_team_name,
+        )
+        if aggregated.get("status") != "success":
+            return aggregated
+
+        return {
+            "status": "success",
+            "team": canonical_team_name,
+            "team_id": team_id,
+            "month": month_value,
+            "working_days": parsed_details["working_days"],
+            "weeks": parsed_details["weeks"],
+            "people": aggregated["people"],
+            "incomplete_people": aggregated["incomplete_people"],
+        }
+
     async def fill_logs_for_days(
         self,
         token: str,
@@ -1152,6 +1349,496 @@ class ERPClient:
         )
 
     # -- private helpers -----------------------------------------------------
+
+    @staticmethod
+    def _coerce_runtime_int(
+        value: Any,
+        field_name: str,
+        *,
+        minimum: int | None = None,
+    ) -> int:
+        if isinstance(value, bool):
+            raise ValueError(f"{field_name} must be an integer.")
+
+        if isinstance(value, int):
+            int_value = value
+        elif isinstance(value, str):
+            stripped = value.strip()
+            if not stripped or not re.fullmatch(r"\d+", stripped):
+                raise ValueError(f"{field_name} must be an integer.")
+            int_value = int(stripped)
+        else:
+            raise ValueError(f"{field_name} must be an integer.")
+
+        if minimum is not None and int_value < minimum:
+            raise ValueError(f"{field_name} must be >= {minimum}.")
+        return int_value
+
+    @staticmethod
+    def _validate_month(month: str) -> str:
+        if not isinstance(month, str) or not re.fullmatch(r"\d{4}-\d{2}", month.strip()):
+            raise ValueError("month must be in YYYY-MM format.")
+        normalized = month.strip()
+        try:
+            date.fromisoformat(f"{normalized}-01")
+        except ValueError as exc:
+            raise ValueError("month must be in YYYY-MM format.") from exc
+        return normalized
+
+    @staticmethod
+    def _validate_iso_date(value: str, field_name: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError(f"{field_name} must be an ISO date.")
+        normalized = value.strip()
+        try:
+            date.fromisoformat(normalized)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be an ISO date.") from exc
+        return normalized
+
+    @staticmethod
+    def _extract_bounded_list(
+        payload: Any,
+        keys: tuple[str, ...],
+    ) -> list[Any] | None:
+        if isinstance(payload, list):
+            return payload
+        if isinstance(payload, dict):
+            for key in keys:
+                value = payload.get(key)
+                if isinstance(value, list):
+                    return value
+        return None
+
+    async def _resolve_authorized_team(
+        self,
+        token: str,
+        team_name: str,
+    ) -> dict[str, Any]:
+        teams_result = await self.get_approver_teams(token)
+        if teams_result.get("status") != "success":
+            return teams_result
+
+        team_items = self._extract_bounded_list(
+            teams_result.get("data"),
+            ("data", "results", "items", "teams"),
+        )
+        if team_items is None:
+            return {
+                "status": "error",
+                "message": "Approver teams response did not contain a team list.",
+            }
+
+        search = str(team_name or "").strip().lower()
+        for item in team_items:
+            if not isinstance(item, dict):
+                continue
+            raw_name = item.get("name") or item.get("team_name") or item.get("team")
+            if not isinstance(raw_name, str):
+                continue
+            if raw_name.strip().lower() != search:
+                continue
+            try:
+                team_id = self._coerce_runtime_int(item.get("id"), "team_id", minimum=0)
+            except ValueError:
+                continue
+            return {
+                "status": "success",
+                "team": raw_name.strip(),
+                "team_id": team_id,
+            }
+
+        return {
+            "status": "error",
+            "message": f"Authorized team '{team_name}' not found.",
+        }
+
+    def _parse_team_month_details_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        if result.get("status") != "success":
+            return result
+
+        data = result.get("data")
+        if not isinstance(data, dict):
+            return {
+                "status": "error",
+                "message": "Team month details response must be an object.",
+            }
+
+        try:
+            working_days = self._coerce_runtime_int(data.get("working_days", 0), "working_days")
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
+        raw_weeks = data.get("weeks")
+        if not isinstance(raw_weeks, list):
+            return {"status": "error", "message": "Team month details weeks must be a list."}
+
+        weeks: list[dict[str, Any]] = []
+        week_map: dict[str, dict[str, Any]] = {}
+        for raw_week in raw_weeks:
+            if not isinstance(raw_week, dict):
+                return {
+                    "status": "error",
+                    "message": "Team month details contained a malformed week entry.",
+                }
+            try:
+                week_starting = self._validate_iso_date(
+                    raw_week.get("week_starting", ""),
+                    "week_starting",
+                )
+            except ValueError as exc:
+                return {"status": "error", "message": str(exc)}
+
+            if week_starting in week_map:
+                return {
+                    "status": "error",
+                    "message": "Team month details contained a duplicate week_starting.",
+                }
+
+            incomplete_raw = raw_week.get("incomplete_ids")
+            if not isinstance(incomplete_raw, list):
+                return {
+                    "status": "error",
+                    "message": "Week incomplete_ids must be a list.",
+                }
+
+            try:
+                incomplete_ids = [
+                    self._coerce_runtime_int(item, "incomplete_id", minimum=0)
+                    for item in incomplete_raw
+                ]
+            except ValueError as exc:
+                return {"status": "error", "message": str(exc)}
+
+            is_approved = raw_week.get("is_approved")
+            if not isinstance(is_approved, bool):
+                return {
+                    "status": "error",
+                    "message": "Week is_approved must be a boolean.",
+                }
+
+            week_entry = {
+                "week_starting": week_starting,
+                "incomplete_ids": incomplete_ids,
+                "is_approved": is_approved,
+            }
+            weeks.append(week_entry)
+            week_map[week_starting] = week_entry
+
+        return {
+            "status": "success",
+            "working_days": working_days,
+            "weeks": weeks,
+            "week_map": week_map,
+        }
+
+    async def _collect_team_month_rows(
+        self,
+        token: str,
+        team_id: int,
+        month: str,
+    ) -> dict[str, Any]:
+        rows: list[dict[str, Any]] = []
+        offset = 0
+        reported_count: int | None = None
+
+        for _ in range(_MAX_APPROVER_MONTH_PAGES):
+            page_result = await self.get_team_month_project_logs_page(
+                token,
+                team_id,
+                month,
+                _APPROVER_PAGE_LIMIT,
+                offset,
+            )
+            if page_result.get("status") != "success":
+                return page_result
+
+            data = page_result.get("data")
+            if not isinstance(data, dict):
+                return {
+                    "status": "error",
+                    "message": "Team month page response must be an object.",
+                }
+
+            try:
+                count = self._coerce_runtime_int(data.get("count"), "count", minimum=0)
+            except ValueError as exc:
+                return {"status": "error", "message": str(exc)}
+
+            if reported_count is None:
+                reported_count = count
+            elif count != reported_count:
+                return {
+                    "status": "error",
+                    "message": "Team month pages reported inconsistent counts.",
+                }
+
+            page_rows = data.get("results")
+            if not isinstance(page_rows, list):
+                return {
+                    "status": "error",
+                    "message": "Team month page results must be a list.",
+                }
+            if any(not isinstance(row, dict) for row in page_rows):
+                return {
+                    "status": "error",
+                    "message": "Team month page results contained a malformed row.",
+                }
+            typed_rows = cast(list[dict[str, Any]], page_rows)
+
+            if len(typed_rows) > _APPROVER_PAGE_LIMIT:
+                return {
+                    "status": "error",
+                    "message": "Team month page results exceeded the requested page size.",
+                }
+            if offset + len(typed_rows) > count:
+                return {
+                    "status": "error",
+                    "message": "Team month page results exceeded the reported count.",
+                }
+            if offset + len(typed_rows) < count and not typed_rows:
+                return {
+                    "status": "error",
+                    "message": (
+                        "Encountered an empty page before the reported count was exhausted."
+                    ),
+                }
+            if offset + len(typed_rows) < count and len(typed_rows) != _APPROVER_PAGE_LIMIT:
+                return {
+                    "status": "error",
+                    "message": (
+                        "Encountered a short page before the reported count was exhausted."
+                    ),
+                }
+
+            rows.extend(typed_rows)
+            if len(rows) > _MAX_APPROVER_MONTH_ROWS or count > _MAX_APPROVER_MONTH_ROWS:
+                return {
+                    "status": "error",
+                    "message": "Team month response exceeded the supported row limit.",
+                }
+
+            if offset + len(typed_rows) >= count:
+                return {"status": "success", "rows": rows}
+
+            offset += len(typed_rows)
+
+        return {
+            "status": "error",
+            "message": "Team month response exceeded the supported page limit.",
+        }
+
+    @classmethod
+    def _extract_row_entity(
+        cls,
+        row: dict[str, Any],
+        field_name: str,
+        *,
+        require_id: bool = True,
+    ) -> tuple[int | None, str]:
+        entity = row.get(field_name)
+        raw_id = row.get(f"{field_name}_id")
+        raw_name = row.get(f"{field_name}_name")
+
+        if isinstance(entity, dict):
+            raw_id = entity.get("id", raw_id)
+            raw_name = entity.get("name", raw_name)
+        elif raw_name is None and isinstance(entity, str):
+            raw_name = entity
+
+        entity_id: int | None = None
+        if raw_id is not None:
+            entity_id = cls._coerce_runtime_int(raw_id, f"{field_name}_id", minimum=0)
+        elif require_id:
+            raise ValueError(f"{field_name}_id must be an integer.")
+
+        if raw_name is None:
+            name = ""
+        elif isinstance(raw_name, str):
+            name = raw_name.strip()
+        else:
+            name = str(raw_name)
+
+        return entity_id, name
+
+    @classmethod
+    def _logged_time_to_hours(cls, value: Any) -> float:
+        if isinstance(value, bool):
+            raise ValueError("logged_time must be numeric.")
+        if isinstance(value, (int, float)):
+            return round(float(value), 2)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return 0.0
+            try:
+                return round(float(stripped), 2)
+            except ValueError as exc:
+                raise ValueError("logged_time must be numeric.") from exc
+        if isinstance(value, dict):
+            hours = cls._coerce_runtime_int(value.get("hours", value.get("hour", 0)), "hours")
+            minutes = cls._coerce_runtime_int(
+                value.get("minutes", value.get("minute", 0)),
+                "minutes",
+                minimum=0,
+            )
+            return round(hours + (minutes / 60), 2)
+        raise ValueError("logged_time must be numeric.")
+
+    @classmethod
+    def _extract_row_week_entries(cls, row: dict[str, Any]) -> list[dict[str, Any]]:
+        weekly_distribution = row.get("weekly_distribution")
+        if isinstance(weekly_distribution, list):
+            entries: list[dict[str, Any]] = []
+            for item in weekly_distribution:
+                if not isinstance(item, dict):
+                    raise ValueError("weekly_distribution entries must be objects.")
+                week_starting = cls._validate_iso_date(
+                    item.get("week_starting", ""), "week_starting"
+                )
+                entries.append(
+                    {
+                        "week_starting": week_starting,
+                        "logged_time": cls._logged_time_to_hours(item.get("logged_time", 0)),
+                        "is_completed": bool(
+                            item.get("is_completed", row.get("is_completed", False))
+                        ),
+                    }
+                )
+            return entries
+
+        week_starting = cls._validate_iso_date(row.get("week_starting", ""), "week_starting")
+        return [
+            {
+                "week_starting": week_starting,
+                "logged_time": cls._logged_time_to_hours(row.get("logged_time", 0)),
+                "is_completed": bool(row.get("is_completed", False)),
+            }
+        ]
+
+    def _aggregate_team_month_rows(
+        self,
+        rows: list[dict[str, Any]],
+        weeks: list[dict[str, Any]],
+        team_id: int,
+        team_name: str,
+    ) -> dict[str, Any]:
+        people: dict[int, dict[str, Any]] = {}
+        valid_week_keys = {week["week_starting"] for week in weeks}
+
+        try:
+            for row in rows:
+                row_id = self._coerce_runtime_int(row.get("id"), "row_id", minimum=0)
+                person_id, person_name = self._extract_row_entity(row, "person")
+                row_team_id, _row_team_name = self._extract_row_entity(
+                    row,
+                    "team",
+                    require_id=False,
+                )
+                subteam_id, subteam_name = self._extract_row_entity(row, "subteam")
+
+                if row_team_id is not None and row_team_id != team_id:
+                    continue
+
+                person_bucket = people.setdefault(
+                    cast(int, person_id),
+                    {
+                        "person_id": person_id,
+                        "row_name": person_name,
+                        "team_hours": 0.0,
+                        "subteams": [],
+                        "subteam_ids": set(),
+                        "week_row_ids": {},
+                        "week_hours": {},
+                        "leaves": [],
+                    },
+                )
+                if person_name:
+                    person_bucket["row_name"] = person_name
+
+                row_leaves = row.get("leaves")
+                if not person_bucket["leaves"] and (
+                    isinstance(row_leaves, list)
+                    or (isinstance(row_leaves, (int, float)) and not isinstance(row_leaves, bool))
+                ):
+                    person_bucket["leaves"] = row_leaves
+
+                if subteam_id not in person_bucket["subteam_ids"]:
+                    person_bucket["subteam_ids"].add(subteam_id)
+                    person_bucket["subteams"].append(
+                        {
+                            "subteam_id": subteam_id,
+                            "subteam_name": subteam_name,
+                            "row_id": row_id,
+                            "row_ids": [row_id],
+                        }
+                    )
+                else:
+                    for subteam in person_bucket["subteams"]:
+                        if subteam["subteam_id"] != subteam_id:
+                            continue
+                        if row_id not in subteam["row_ids"]:
+                            subteam["row_ids"].append(row_id)
+                        break
+
+                for week_entry in self._extract_row_week_entries(row):
+                    week_starting = week_entry["week_starting"]
+                    if valid_week_keys and week_starting not in valid_week_keys:
+                        continue
+
+                    logged_time = week_entry["logged_time"]
+                    person_bucket["team_hours"] = round(
+                        person_bucket["team_hours"] + logged_time,
+                        2,
+                    )
+                    person_bucket["week_hours"][week_starting] = round(
+                        person_bucket["week_hours"].get(week_starting, 0.0) + logged_time,
+                        2,
+                    )
+                    person_bucket["week_row_ids"].setdefault(week_starting, set()).add(row_id)
+        except ValueError as exc:
+            return {"status": "error", "message": str(exc)}
+
+        week_map = {week["week_starting"]: week for week in weeks}
+        people_out: list[dict[str, Any]] = []
+        incomplete_people: list[int] = []
+        for person_id, bucket in people.items():
+            person_weeks: list[dict[str, Any]] = []
+            person_incomplete = False
+            for week_starting, week in week_map.items():
+                incomplete_ids = set(week.get("incomplete_ids") or [])
+                row_ids = bucket["week_row_ids"].get(week_starting, set())
+                is_completed = not bool(row_ids & incomplete_ids)
+                person_weeks.append(
+                    {
+                        "week_starting": week_starting,
+                        "logged_time": bucket["week_hours"].get(week_starting, 0.0),
+                        "is_completed": is_completed,
+                    }
+                )
+                if not is_completed:
+                    person_incomplete = True
+            people_out.append(
+                {
+                    "person_id": person_id,
+                    "name": bucket.get("row_name") or "",
+                    "subteams": bucket["subteams"],
+                    "team_hours": bucket["team_hours"],
+                    "total_hours": bucket["team_hours"],
+                    "weeks": person_weeks,
+                    "is_completed": not person_incomplete,
+                    "leaves": bucket.get("leaves", []),
+                }
+            )
+            if person_incomplete:
+                incomplete_people.append(person_id)
+
+        return {
+            "status": "success",
+            "team": team_name,
+            "people": people_out,
+            "incomplete_people": incomplete_people,
+        }
 
     async def _save_api_upsert(
         self,

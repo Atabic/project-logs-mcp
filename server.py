@@ -12,6 +12,7 @@ import functools
 import importlib.metadata
 import logging
 import os
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import date as date_type
@@ -46,9 +47,7 @@ logging.basicConfig(
 # ---------------------------------------------------------------------------
 
 ALLOWED_DOMAIN: str = os.environ.get("ALLOWED_DOMAIN", "arbisoft.com").lower().strip()
-ERP_BASE_URL: str = os.environ.get(
-    "ERP_API_BASE_URL", "https://erp.arbisoft.com/api/v1/"
-)
+ERP_BASE_URL: str = os.environ.get("ERP_API_BASE_URL", "https://erp.arbisoft.com/api/v1/")
 
 try:
     _APP_VERSION: str = importlib.metadata.version("erp-mcp")
@@ -141,6 +140,7 @@ async def health_check(request: Request) -> JSONResponse:
     """Return 200 OK for Docker health checks and load balancers."""
     return JSONResponse({"status": "ok"})
 
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
@@ -148,11 +148,17 @@ async def health_check(request: Request) -> JSONResponse:
 _MAX_FILL_DAYS: int = 31
 _MAX_QUERY_DAYS: int = 366
 _MAX_DESCRIPTION_LEN: int = 5000
+_MONTH_PATTERN = re.compile(r"\d{4}-\d{2}")
 
 
 def _check_erp_result(result: dict[str, Any]) -> dict[str, Any]:
     """Raise ToolError if ERPClient returned an error dict."""
     if isinstance(result, dict) and result.get("status") == "error":
+        if result.get("status_code") == 403:
+            raise ToolError(
+                "Access denied by ERP. You do not have permission to access or modify "
+                "these team timelogs."
+            )
         raise ToolError(result.get("message", "ERP operation failed"))
     return result
 
@@ -209,13 +215,9 @@ async def _get_erp_token() -> tuple[str, str]:
         raise PermissionError("Google token does not contain an email claim.")
 
     if hd != ALLOWED_DOMAIN:
-        raise PermissionError(
-            f"Access restricted to {ALLOWED_DOMAIN} accounts."
-        )
+        raise PermissionError(f"Access restricted to {ALLOWED_DOMAIN} accounts.")
     if not email.endswith(f"@{ALLOWED_DOMAIN}"):
-        raise PermissionError(
-            f"Access restricted to {ALLOWED_DOMAIN} accounts."
-        )
+        raise PermissionError(f"Access restricted to {ALLOWED_DOMAIN} accounts.")
 
     # Exchange the raw Google access token for an ERP session token.
     logger.debug("Exchanging Google token for ERP token (email=%s)", email)
@@ -229,6 +231,100 @@ async def _get_erp_token() -> tuple[str, str]:
         ) from exc
     logger.debug("ERP token exchange successful for %s", verified_email)
     return erp_token, verified_email
+
+
+def _validate_month(month: str) -> str:
+    """Validate and normalize a YYYY-MM month string."""
+    if not isinstance(month, str):
+        raise ValueError("month must be in YYYY-MM format.")
+    normalized = month.strip()
+    if not _MONTH_PATTERN.fullmatch(normalized):
+        raise ValueError("month must be in YYYY-MM format.")
+    try:
+        date_type.fromisoformat(f"{normalized}-01")
+    except ValueError as exc:
+        raise ValueError("month must be in YYYY-MM format.") from exc
+    return normalized
+
+
+def _validate_week_starting(week_starting: str) -> str:
+    """Validate and normalize a YYYY-MM-DD date string."""
+    try:
+        week_date = date_type.fromisoformat(week_starting)
+    except ValueError as exc:
+        raise ValueError("week_starting must be an ISO date.") from exc
+    return week_date.isoformat()
+
+
+async def _get_team_timelog_snapshot(token: str, team_name: str, month: str) -> dict[str, Any]:
+    """Fetch the authorized team timelog snapshot for a month."""
+    return _check_erp_result(await _get_erp().list_team_timelogs(token, team_name, month))
+
+
+def _find_team_person(snapshot: dict[str, Any], person_id: int) -> dict[str, Any]:
+    """Return the selected person from an authorized team snapshot."""
+    people = snapshot.get("people", [])
+    if not isinstance(people, list):
+        raise ToolError("Authorized team snapshot did not include a people list.")
+    for person in people:
+        if not isinstance(person, dict):
+            continue
+        if person.get("person_id") == person_id:
+            return person
+    team_name = snapshot.get("team", "the authorized team")
+    raise ToolError(f"person_id {person_id} not found in {team_name}.")
+
+
+def _incomplete_row_ids(snapshot: dict[str, Any]) -> set[int]:
+    """Return the union of week incomplete_ids from an authorized team snapshot."""
+    weeks = snapshot.get("weeks", [])
+    if not isinstance(weeks, list):
+        raise ToolError("Authorized team snapshot did not include a weeks list.")
+    incomplete: set[int] = set()
+    for week in weeks:
+        if not isinstance(week, dict):
+            continue
+        ids = week.get("incomplete_ids", [])
+        if not isinstance(ids, list):
+            continue
+        for value in ids:
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int):
+                incomplete.add(value)
+    return incomplete
+
+
+def _subteam_row_ids(subteam: dict[str, Any]) -> set[int]:
+    """Return snapshot row IDs for a subteam, falling back to legacy `row_id`."""
+    ids: set[int] = set()
+    raw = subteam.get("row_ids")
+    if isinstance(raw, list):
+        for value in raw:
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int):
+                ids.add(value)
+    if not ids:
+        row_id = subteam.get("row_id")
+        if isinstance(row_id, int) and not isinstance(row_id, bool):
+            ids.add(row_id)
+    if not ids:
+        raise ToolError("Authorized team snapshot did not include a row_id for that subteam.")
+    return ids
+
+
+def _find_team_subteam(person: dict[str, Any], subteam_id: int) -> dict[str, Any]:
+    """Return the selected subteam from a team person snapshot."""
+    subteams = person.get("subteams", [])
+    if not isinstance(subteams, list):
+        raise ToolError("Authorized team snapshot did not include a subteams list.")
+    for subteam in subteams:
+        if not isinstance(subteam, dict):
+            continue
+        if subteam.get("subteam_id") == subteam_id:
+            return subteam
+    raise ToolError(f"subteam_id {subteam_id} not found for person_id {person.get('person_id')}.")
 
 
 # ---------------------------------------------------------------------------
@@ -300,9 +396,7 @@ async def get_logs_for_date_range(
         start = date_type.fromisoformat(start_date)
         end = date_type.fromisoformat(end_date)
     except ValueError as exc:
-        raise ValueError(
-            f"Invalid date format. Use YYYY-MM-DD. Details: {exc}"
-        ) from exc
+        raise ValueError(f"Invalid date format. Use YYYY-MM-DD. Details: {exc}") from exc
     if end < start:
         raise ValueError("end_date must be on or after start_date.")
     day_span = (end - start).days + 1
@@ -313,9 +407,7 @@ async def get_logs_for_date_range(
         )
 
     token, _email = await _get_erp_token()
-    return _check_erp_result(
-        await _get_erp().get_logs_for_date_range(token, start_date, end_date)
-    )
+    return _check_erp_result(await _get_erp().get_logs_for_date_range(token, start_date, end_date))
 
 
 @mcp.tool
@@ -331,9 +423,151 @@ async def get_month_logs(year: int, month: int) -> dict[str, Any]:
     return _check_erp_result(await _get_erp().get_month_logs(token, year, month))
 
 
+@mcp.tool
+@_tool_error_handler("Failed to fetch team timelogs. Please try again.")
+async def timelogs_list_team(team_name: str, month: str) -> dict[str, Any]:
+    """Get the authorized team timelog snapshot for a month.
+
+    Args:
+        team_name: Authorized team name to view.
+        month: Month in YYYY-MM format.
+    """
+    month_value = _validate_month(month)
+    token, _email = await _get_erp_token()
+    return await _get_team_timelog_snapshot(token, team_name, month_value)
+
+
+@mcp.tool
+@_tool_error_handler("Failed to fetch team member timelog summary. Please try again.")
+async def timelogs_view_person(team_name: str, person_id: int, month: str) -> dict[str, Any]:
+    """Get one person's timelog summary from the authorized team snapshot.
+
+    Returns only the selected person's summary for the requested team/month.
+
+    Args:
+        team_name: Authorized team name to view.
+        person_id: Team member person ID from the team snapshot.
+        month: Month in YYYY-MM format.
+    """
+    month_value = _validate_month(month)
+    token, _email = await _get_erp_token()
+    snapshot = await _get_team_timelog_snapshot(token, team_name, month_value)
+    return {
+        "status": "success",
+        "team": snapshot.get("team", team_name),
+        "team_id": snapshot.get("team_id"),
+        "month": snapshot.get("month", month_value),
+        "working_days": snapshot.get("working_days"),
+        "weeks": snapshot.get("weeks", []),
+        "person": _find_team_person(snapshot, person_id),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Write tools
 # ---------------------------------------------------------------------------
+
+
+@mcp.tool
+@_tool_error_handler("Failed to send team timelog reminder. Please try again.")
+async def timelogs_remind_member(
+    team_name: str,
+    person_id: int,
+    subteam_id: int,
+    month: str,
+) -> dict[str, Any]:
+    """Send a reminder for an incomplete team member timelog row.
+
+    This is a write action and only runs after the authorized team snapshot
+    confirms any selected member/subteam `row_ids` value appears in
+    `weeks[].incomplete_ids`.
+
+    Args:
+        team_name: Authorized team name to validate against.
+        person_id: Team member person ID from the team snapshot.
+        subteam_id: Team subteam ID for the reminder target.
+        month: Month in YYYY-MM format.
+    """
+    month_value = _validate_month(month)
+    token, email = await _get_erp_token()
+    snapshot = await _get_team_timelog_snapshot(token, team_name, month_value)
+    person = _find_team_person(snapshot, person_id)
+    subteam = _find_team_subteam(person, subteam_id)
+    if not (_subteam_row_ids(subteam) & _incomplete_row_ids(snapshot)):
+        raise ToolError(
+            f"person_id {person_id} on subteam_id {subteam_id} is already complete "
+            f"for {month_value}."
+        )
+
+    result = _check_erp_result(
+        await _get_erp().send_team_logs_reminder(token, person_id, subteam_id, month_value)
+    )
+    logger.info(
+        "WRITE_OP tool=timelogs_remind_member user=%s team=%s person_id=%s subteam_id=%s month=%s",
+        email,
+        snapshot.get("team", team_name),
+        person_id,
+        subteam_id,
+        month_value,
+    )
+    return result
+
+
+@mcp.tool
+@_tool_error_handler("Failed to approve team timelog week. Please try again.")
+async def timelogs_approve_week(
+    team_name: str,
+    month: str,
+    week_starting: str,
+) -> dict[str, Any]:
+    """Approve one team week after snapshot validation.
+
+    This is a write action and only runs after the authorized team snapshot
+    confirms the requested week exists, is not already approved, and has no
+    incomplete IDs.
+
+    Args:
+        team_name: Authorized team name to validate against.
+        month: Month in YYYY-MM format.
+        week_starting: Week date in YYYY-MM-DD format from the fresh team snapshot.
+    """
+    month_value = _validate_month(month)
+    week_value = _validate_week_starting(week_starting)
+    token, email = await _get_erp_token()
+    snapshot = await _get_team_timelog_snapshot(token, team_name, month_value)
+
+    raw_team_id = snapshot.get("team_id")
+    if not isinstance(raw_team_id, int):
+        raise ToolError("Authorized team snapshot did not include a numeric team_id.")
+
+    target_week: dict[str, Any] | None = None
+    for week in snapshot.get("weeks", []):
+        if week.get("week_starting") == week_value:
+            target_week = week
+            break
+    if target_week is None:
+        raise ToolError(
+            f"Week starting {week_value} is not present in {snapshot.get('team', team_name)}."
+        )
+    if target_week.get("is_approved"):
+        raise ToolError(f"Week starting {week_value} is already approved.")
+    if target_week.get("incomplete_ids"):
+        raise ToolError(f"Week starting {week_value} has incomplete logs and cannot be approved.")
+
+    result = _check_erp_result(
+        await _get_erp().approve_team_logs(token, raw_team_id, month_value, week_value)
+    )
+    if result.get("already_approved") is not True:
+        logger.info(
+            "WRITE_OP tool=timelogs_approve_week user=%s team=%s team_id=%s "
+            "month=%s week_starting=%s",
+            email,
+            snapshot.get("team", team_name),
+            raw_team_id,
+            month_value,
+            week_value,
+        )
+    return result
 
 
 @mcp.tool
@@ -366,9 +600,7 @@ async def create_or_update_log(
     if len(description) > _MAX_DESCRIPTION_LEN:
         raise ToolError(f"Description too long (max {_MAX_DESCRIPTION_LEN} characters)")
     if hours <= 0 or hours > 24:
-        raise ValueError(
-            f"hours must be between 0 (exclusive) and 24 (inclusive), got {hours}"
-        )
+        raise ValueError(f"hours must be between 0 (exclusive) and 24 (inclusive), got {hours}")
     if round(hours * 60) < 1:
         raise ToolError("Hours too small: rounds to 0 minutes. Minimum is ~0.02 (1 minute).")
     token, email = await _get_erp_token()
@@ -387,7 +619,10 @@ async def create_or_update_log(
     )
     logger.info(
         "WRITE_OP tool=create_or_update_log user=%s date=%s project_id=%s hours=%s",
-        email, date, resolved_project_id, hours,
+        email,
+        date,
+        resolved_project_id,
+        hours,
     )
     return result
 
@@ -428,7 +663,9 @@ async def delete_log(
     )
     logger.info(
         "WRITE_OP tool=delete_log user=%s date=%s project_id=%s",
-        email, date, resolved_project_id,
+        email,
+        date,
+        resolved_project_id,
     )
     return result
 
@@ -456,7 +693,9 @@ async def complete_week_log(
     )
     logger.info(
         "WRITE_OP tool=complete_week_log user=%s week_starting=%s save_draft=%s",
-        email, week_starting, save_draft,
+        email,
+        week_starting,
+        save_draft,
     )
     return result
 
@@ -496,8 +735,7 @@ async def fill_logs_for_days(
         raise ToolError(f"Description too long (max {_MAX_DESCRIPTION_LEN} characters)")
     if hours_per_day <= 0 or hours_per_day > 24:
         raise ValueError(
-            f"hours_per_day must be between 0 (exclusive) and 24 (inclusive), "
-            f"got {hours_per_day}"
+            f"hours_per_day must be between 0 (exclusive) and 24 (inclusive), got {hours_per_day}"
         )
     if round(hours_per_day * 60) < 1:
         raise ToolError("Hours too small: rounds to 0 minutes. Minimum is ~0.02 (1 minute).")
@@ -506,9 +744,7 @@ async def fill_logs_for_days(
         start = date_type.fromisoformat(start_date)
         end = date_type.fromisoformat(end_date)
     except ValueError as exc:
-        raise ValueError(
-            f"Invalid date format. Use YYYY-MM-DD. Details: {exc}"
-        ) from exc
+        raise ValueError(f"Invalid date format. Use YYYY-MM-DD. Details: {exc}") from exc
 
     day_count = (end - start).days + 1
     if day_count > _MAX_FILL_DAYS:
@@ -537,7 +773,11 @@ async def fill_logs_for_days(
     )
     logger.info(
         "WRITE_OP tool=fill_logs_for_days user=%s start=%s end=%s project_id=%s days=%s",
-        email, start_date, end_date, resolved_project_id, day_count,
+        email,
+        start_date,
+        end_date,
+        resolved_project_id,
+        day_count,
     )
     return result
 
@@ -571,9 +811,7 @@ async def check_person_week_project_exists(
     client = _get_erp()
     resolved_project_id = await client.resolve_project_id(token, project_id, project_name)
     return _check_erp_result(
-        await client.check_person_week_project_exists(
-            token, date, resolved_project_id
-        )
+        await client.check_person_week_project_exists(token, date, resolved_project_id)
     )
 
 
